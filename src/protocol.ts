@@ -6,6 +6,7 @@ export interface EventOptions {
 }
 
 export interface App {
+  mode?: "audience";
   platform: PlatformName;
   bundleId: string;
   version: string;
@@ -127,13 +128,14 @@ function measurement(value: unknown): Measurement | undefined {
     return { id, page, kind, name, revenueMinor, currency };
 }
 
-export function restore(saved: string, platform: PlatformName, bundleId: string, now: number): State {
+export function restore(saved: string, platform: PlatformName, bundleId: string, now: number, preferenceOnly: boolean): State {
   const data: unknown = JSON.parse(saved);
   if (!record(data) || !Array.isArray(data.batches) || data.batches.length > queueLimit)
     throw new TypeError("Invalid analytics queue");
-  const today = dayOf(now);
   const state: State = { batches: [] };
   if (data.optIn === true) state.optIn = true;
+  if (preferenceOnly) return state;
+  const today = dayOf(now);
   if (validDay(data.installed, today)) state.installed = data.installed;
   if (typeof data.source === "string" && namePattern.test(data.source)) state.source = data.source;
   if (record(data.visitor) && data.visitor.day === today && typeof data.visitor.id === "string" &&

@@ -16,6 +16,7 @@ export interface AnalyticsOptions {
   appId: string;
   bundleId: string;
   version: string;
+  mode?: "standard" | "audience";
   source?: string;
   endpoint?: string;
   randomUUID?: () => string;
@@ -50,12 +51,13 @@ const defaultEndpoint = "https://collect.noowho.co/collect/app";
 const endpointPattern = /^(?:https:\/\/[a-z0-9][a-z0-9.-]*|http:\/\/(?:localhost|127\.0\.0\.1|10\.0\.2\.2|\[::1\]))(?::\d{1,5})?\/[a-z0-9._~/-]+$/i;
 const sessionTimeout = 30 * 60 * 1000;
 
-function validConfig(options: AnalyticsOptions, platform: PlatformName, endpoint: string) {
-  const { appId, bundleId, version, source } = options;
+function validConfig(options: AnalyticsOptions, platform: PlatformName, endpoint: string, source?: string) {
+  const { appId, bundleId, version, mode = "standard" } = options;
   const bundlePattern = platform === "android"
     ? /^[a-z]\w*(?:\.[a-z]\w*)+$/i
     : /^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$/i;
-  return typeof appId === "string" && /^[\w-]{1,128}$/.test(appId) &&
+  return (mode === "standard" || mode === "audience") &&
+    typeof appId === "string" && /^[\w-]{1,128}$/.test(appId) &&
     typeof bundleId === "string" && bundleId.length <= 253 && bundlePattern.test(bundleId) &&
     typeof version === "string" && versionPattern.test(version) &&
     (source === undefined || (typeof source === "string" && namePattern.test(source))) &&
@@ -63,9 +65,11 @@ function validConfig(options: AnalyticsOptions, platform: PlatformName, endpoint
 }
 
 export function client(options: AnalyticsOptions, device?: Device): Analytics {
-  const { appId, bundleId, version, source, storage, endpoint = defaultEndpoint, onIssue } = options;
+  const { appId, bundleId, version, storage, endpoint = defaultEndpoint, onIssue } = options;
+  const audience = options.mode === "audience";
+  const source = audience ? undefined : options.source;
   const randomUUID = options.randomUUID ?? (() => globalThis.crypto.randomUUID());
-  const configured = device && validConfig(options, device.platform, endpoint);
+  const configured = device && validConfig(options, device.platform, endpoint, source);
   if (device && !configured) onIssue?.("configuration");
   const key = "Noowho." + device?.platform + "." + appId + "." + bundleId +
     (endpoint === defaultEndpoint ? "" : "." + endpoint);
@@ -91,14 +95,18 @@ export function client(options: AnalyticsOptions, device?: Device): Analytics {
     for (const listener of listeners) listener();
   }
 
-  function save() {
-    if (!storage || scheduled) return;
+  function save(preference = false) {
+    if (!storage || scheduled || (audience && !preference)) return;
     scheduled = true;
     writing = writing.then(async () => {
       scheduled = false;
       const optingOut = explicit === false;
       try {
-        await storage.setItem(key, optingOut ? "disabled" : JSON.stringify(state));
+        if (optingOut) await storage.setItem(key, "disabled");
+        else if (!audience) await storage.setItem(key, JSON.stringify(state));
+        else if (state.optIn) await storage.setItem(key, "audience");
+        else if (storage.removeItem) await storage.removeItem(key);
+        else await storage.setItem(key, "");
       } catch {
         onIssue?.("storage");
         if (optingOut && options.enabled === false && storage.removeItem)
@@ -127,7 +135,7 @@ export function client(options: AnalyticsOptions, device?: Device): Analytics {
       onIssue?.("random");
       return;
     }
-    if (storage && (!state.installed || state.installed > day)) {
+    if (!audience && storage && (!state.installed || state.installed > day)) {
       state.installed = day;
       state.source = source;
     }
@@ -135,9 +143,14 @@ export function client(options: AnalyticsOptions, device?: Device): Analytics {
     const visitor = state.visitor.id;
     if (!batch || batch.app.visitor !== visitor || batch.app.version !== version ||
       batch.events.length >= batchSize || (state.batches.length === 1 && transport.sending())) {
-      const app: App = { platform: device.platform, bundleId, version, visitor, installed: state.installed };
-      if (versionPattern.test(device.osVersion)) app.osVersion = device.osVersion;
-      app.source = storage ? state.source : source;
+      const app: App = { platform: device.platform, bundleId, version, visitor };
+      if (audience) app.mode = "audience";
+      else {
+        const { osVersion } = device;
+        app.installed = state.installed;
+        if (versionPattern.test(osVersion)) app.osVersion = osVersion;
+        app.source = storage ? state.source : source;
+      }
       batch = { app, events: [] };
       state.batches.push(batch);
     }
@@ -162,14 +175,18 @@ export function client(options: AnalyticsOptions, device?: Device): Analytics {
     const time = Date.now();
     const day = dayOf(time);
     if (page === lastPage && day === lastDay) return;
-    const { width, height } = device.dimensions();
+    const action: Action = { kind: "page", page };
+    if (!audience) {
+      const { width, height } = device.dimensions();
+      action.screen = screenSize(width, height);
+    }
     lastPage = page;
     lastDay = day;
-    enqueue({ kind: "page", page, screen: screenSize(width, height) }, time);
+    enqueue(action, time);
   }
 
   function named(kind: "event" | "error", name: string, details?: EventOptions) {
-    if (!accepting() || (initialized && !foreground)) return;
+    if (audience || !accepting() || (initialized && !foreground)) return;
     if (typeof name !== "string" || !namePattern.test(name) ||
       (details !== undefined && !validRevenue(details?.revenueMinor, details?.currency))) {
       onIssue?.("event");
@@ -199,7 +216,7 @@ export function client(options: AnalyticsOptions, device?: Device): Analytics {
     foreground = device.foreground();
     transport = delivery(endpoint, appId, state, foreground, save, (status) => onIssue?.("delivery", status));
     unobserve = device.observe(changeState);
-    if (options.captureFatalErrors) {
+    if (!audience && options.captureFatalErrors) {
       removeFatal = device.onFatal((code) => {
         named("error", code);
         void transport?.flush();
@@ -228,11 +245,17 @@ export function client(options: AnalyticsOptions, device?: Device): Analytics {
   async function initialize() {
     if (!device || !configured) return;
     let stored: string | null = null;
+    let restored = false;
     if (storage) {
       try {
         stored = await storage.getItem(key);
         if (disposed || initialized) return;
-        if (stored && stored !== "disabled") state = restore(stored, device.platform, bundleId, Date.now());
+        if (stored === "audience") {
+          if (audience) state.optIn = true;
+        } else if (stored && stored !== "disabled") {
+          state = restore(stored, device.platform, bundleId, Date.now(), audience);
+          restored = true;
+        }
       } catch {
         stored = "disabled";
         onIssue?.("storage");
@@ -244,11 +267,11 @@ export function client(options: AnalyticsOptions, device?: Device): Analytics {
     if (allowed) {
       if (explicit) state.optIn = true;
       start();
-      if (stored || explicit) save();
     } else {
       stop();
       state = { batches: [] };
     }
+    if (explicit || (restored && (allowed || audience))) save(true);
     waiting.length = 0;
     notify();
   }
@@ -270,7 +293,7 @@ export function client(options: AnalyticsOptions, device?: Device): Analytics {
         state.optIn = true;
         start();
       }
-      save();
+      save(true);
       notify();
     }
     await writing;

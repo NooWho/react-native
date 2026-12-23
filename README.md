@@ -65,6 +65,28 @@ export function MeasurementSwitch() {
 
 5. Enable measurement in your test build, visit a screen and call `await analytics.flush()` if you want to send immediately. Check the last received signal in Noowho.
 
+## Choose a measurement mode
+
+The default `"standard"` mode supports screens, events, revenue and error codes. For screen views alone, use `"audience"` when creating the client. The following example starts enabled unless the user previously turned measurement off. Set `enabled: false` to wait for an explicit choice.
+
+```ts
+export const analytics = createAnalytics({
+  appId: "YOUR_APP_KEY",
+  bundleId: applicationId!,
+  version: nativeApplicationVersion!,
+  mode: "audience",
+  randomUUID,
+  storage: AsyncStorage,
+});
+```
+
+In audience mode the client sends the app key, mode, platform, bundle identifier, app version and a temporary random visitor value. Each view contains a screen path and a timestamped event ID. Use fixed screen names or route templates without personal data.
+
+- The SDK skips screen dimensions, OS version, acquisition source and first-use date. It ignores `event()`, `error()` and `captureFatalErrors`.
+- The visitor value and pending views stay in memory. Restarting the app discards unsent views and generates a new visitor value on the next view. The value also changes at UTC midnight. A person who restarts the app may count more than once per day. Return-day statistics are unavailable.
+- With a storage adapter the client reads the saved preference at startup. On a fresh install it writes nothing until `setEnabled()` records a choice. A failed preference read keeps measurement off.
+- To change modes, dispose the existing client first. Keep the same app key, bundle identifier, endpoint and storage adapter to preserve an opt-out. Switching to audience mode discards any saved standard queue and metadata, retaining only an explicit preference. A saved audience opt-in cannot enable a standard client configured with `enabled: false`.
+
 ## Screens and events
 
 Expo Router route templates keep dynamic values out of screen names. For example, `(tabs)/products/[id]` becomes `/products/:id`. Use `useSegments()` or explicit screen labels. Resolved URLs and route parameters can contain private data. Pass `null` as the screen name to clear the current screen.
@@ -86,7 +108,7 @@ analytics.error("payment_unavailable");
 
 ## React Native without Expo
 
-Install `npm install @noowho/react-native`. Pass the current app identifier and release version from your build configuration. The client reads the platform, OS release and screen dimensions from React Native. It stays inactive on web.
+Install `npm install @noowho/react-native`. Pass the current app identifier and release version from your build configuration. The client reads the platform from React Native. Standard mode also reads the OS release and screen dimensions. The client stays inactive on web.
 
 Supply a secure UUID v4 generator through `randomUUID` if your runtime lacks `globalThis.crypto.randomUUID()`. You can use any storage adapter with asynchronous `getItem(key)` and `setItem(key, value)` methods, such as a named Async Storage v3 instance. The optional `removeItem(key)` method helps clear a saved choice if an opt-out write fails.
 
@@ -97,11 +119,12 @@ Supply a secure UUID v4 generator through `randomUUID` if your runtime lacks `gl
 | `appId` | Required public key for the Noowho app |
 | `bundleId` | Required Android package name or iOS bundle identifier |
 | `version` | Required release version, for example `1.4.0` |
+| `mode` | Defaults to `"standard"`. Use `"audience"` for screen views only. |
 | `enabled` | Defaults to `true`. Pass `false` to wait for explicit opt-in. A saved opt-out always takes precedence at startup. |
-| `storage` | Persists the local preference, first measured UTC day, daily visitor and offline queue |
+| `storage` | Persists the local preference. Standard mode also saves the first measured UTC day, daily visitor and offline queue. |
 | `randomUUID` | Synchronous function that returns a new secure UUID v4 on each call |
-| `source` | Optional acquisition label such as `newsletter`. With storage, the first measured source is retained. |
-| `captureFatalErrors` | Defaults to `false`. Reports a fixed error category when the React Native runtime passes a fatal JS exception to its global handler. |
+| `source` | Optional acquisition label such as `newsletter` in standard mode. With storage, the first measured source is retained. |
+| `captureFatalErrors` | Defaults to `false`. In standard mode, reports a fixed category when React Native passes a fatal JS exception to its global handler. |
 | `endpoint` | Full collector URL. Defaults to `https://collect.noowho.co/collect/app`. Use HTTPS, except for local development. |
 | `onIssue` | Optional diagnostic callback receiving an issue code and, for delivery failures, HTTP status or zero for a transport failure |
 
@@ -110,7 +133,7 @@ The optional fatal handler immediately delegates to the existing React Native er
 ## Delivery and privacy
 
 - The client sends up to 20 measurements per request after a two-second delay, when the batch fills or when the app moves to the background. Temporary failures use increasing delays and honor the collector's retry interval.
-- The queue holds up to 200 measurements. Additional measurements are dropped until space is available. The client discards entries older than 48 hours when loading or processing the queue. With storage, pending batches can survive a restart and keep their original timestamps, release version and event IDs.
+- The queue holds up to 200 measurements. Additional measurements are dropped until space is available. The client discards entries older than 48 hours when loading or processing the queue. In standard mode with storage, pending batches can survive a restart and keep their original timestamps, release version and event IDs.
 - The visitor value changes at UTC midnight on the next measurement. A first measured day supports aggregate return statistics. The SDK reads no account, hardware or advertising identifier. Without storage the queue, preference and daily visitor live in memory only, and the first measured day is omitted.
 - `await analytics.setEnabled(false)` cancels requests where possible, discards pending data, removes listeners and replaces saved state with the disabled preference. Previously delivered data remains in Noowho. Call `await analytics.setEnabled(true)` to resume.
 - `await analytics.flush()` waits for the current delivery attempt and pending storage writes. It respects retry delays. Use `await analytics.dispose()` to stop the client and remove listeners before replacing it. Flush first when you need to send outstanding events.

@@ -53,7 +53,7 @@ function fixture(t, options = {}, platform = "android") {
     return analytics;
   }
   return {
-    analytics: create(), create, calls, issues, responses, listeners,
+    analytics: create(), create, calls, issues, responses, listeners, device,
     foreground(value) {
       active = value;
       for (const listener of listeners) listener(value);
@@ -108,6 +108,142 @@ test("rejects links, raw identifiers, invalid revenue and unstructured error dat
   await analytics.flush();
   assert.equal(issues.length, 15);
   assert.equal(calls.length, 0);
+});
+
+test("audience sends only screen views and skips device details, attribution and error handlers", async t => {
+  const storage = memory();
+  const { analytics, calls, device, issues } = fixture(t, {
+    mode: "audience", storage, source: "invalid source", captureFatalErrors: true,
+  }, "ios");
+  Object.defineProperty(device, "osVersion", { get: () => assert.fail("read OS version") });
+  device.dimensions = () => assert.fail("read screen dimensions");
+  device.onFatal = () => assert.fail("installed error handler");
+  analytics.screen("(tabs)/shop/[item]");
+  analytics.event("signup");
+  assert.equal(await analytics.isEnabled(), true);
+  analytics.event("purchase", { revenueMinor: 1200, currency: "USD" });
+  analytics.error("checkout_failed");
+  analytics.screen("shop/:item");
+  await analytics.flush();
+  assert.equal(calls.length, 1);
+  const { app, events } = calls[0].body;
+  assert.match(app.visitor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(app, {
+    mode: "audience", platform: "ios", bundleId: "com.example.shop", version: "1.2.0", visitor: app.visitor,
+  });
+  assert.match(events[0].id, /^[a-f0-9]{8}-[a-f0-9]{4}-7/);
+  assert.deepEqual(events, [{ kind: "page", page: "/shop/:item", id: events[0].id }]);
+  assert.deepEqual(issues, []);
+  assert.equal(storage.values.size, 0);
+});
+
+test("audience rotates in-memory visitors at UTC midnight and loses offline batches on restart", async t => {
+  const storage = memory();
+  const writes = t.mock.method(storage, "setItem");
+  const { analytics, create, calls, responses } = fixture(t, { mode: "audience", storage });
+  analytics.screen("Home");
+  await analytics.flush();
+  analytics.screen("News");
+  await analytics.flush();
+  assert.equal(calls[0].body.app.visitor, calls[1].body.app.visitor);
+  t.mock.timers.setTime(time + 10 * hour);
+  responses.push(() => { throw new Error("offline"); });
+  analytics.screen("News");
+  await analytics.flush();
+  assert.notEqual(calls[1].body.app.visitor, calls[2].body.app.visitor);
+  await analytics.dispose();
+  const resumed = create();
+  resumed.screen("Settings");
+  await resumed.flush();
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].body.events[0].page, "/Settings");
+  assert.notEqual(calls[2].body.app.visitor, calls[3].body.app.visitor);
+  assert.equal(writes.mock.callCount(), 0);
+  assert.equal(storage.values.size, 0);
+});
+
+test("audience shares refusals with standard mode and stores only an explicit preference", async t => {
+  const storage = memory();
+  const { analytics, create, calls, listeners } = fixture(t, { storage });
+  await analytics.setEnabled(false);
+  await analytics.dispose();
+  const audience = create({ mode: "audience" });
+  audience.screen("Ignored");
+  assert.equal(await audience.isEnabled(), false);
+  assert.equal(listeners.size, 0);
+  await audience.flush();
+  assert.equal(calls.length, 0);
+  await audience.setEnabled(true);
+  audience.screen("Home");
+  await audience.flush();
+  assert.deepEqual([...storage.values.values()], ["audience"]);
+  await audience.dispose();
+  const resumed = create({ mode: "audience", enabled: false });
+  assert.equal(await resumed.isEnabled(), true);
+  await resumed.dispose();
+  const standard = create({ mode: "standard", enabled: false });
+  assert.equal(await standard.isEnabled(), false);
+  await standard.dispose();
+  const disabled = create({ mode: "audience" });
+  await disabled.setEnabled(false);
+  await disabled.dispose();
+  assert.deepEqual([...storage.values.values()], ["disabled"]);
+  assert.equal(await create().isEnabled(), false);
+  assert.equal(calls.length, 1);
+});
+
+test("switching to audience keeps an explicit preference and removes standard batches and metadata", async t => {
+  const storage = memory();
+  const { analytics, create, calls } = fixture(t, { storage, enabled: false, source: "launch" });
+  await analytics.setEnabled(true);
+  analytics.screen("Checkout");
+  analytics.event("purchase");
+  analytics.error("network_error");
+  await analytics.dispose();
+  const saved = JSON.parse([...storage.values.values()][0]);
+  assert.equal(saved.batches[0].events.length, 3);
+  const audience = create({ mode: "audience" });
+  assert.equal(await audience.isEnabled(), true);
+  await audience.flush();
+  assert.equal(calls.length, 0);
+  assert.deepEqual([...storage.values.values()], ["audience"]);
+  audience.screen("Home");
+  await audience.flush();
+  assert.notEqual(calls[0].body.app.visitor, saved.visitor.id);
+  assert.equal(calls[0].body.events.length, 1);
+  await audience.dispose();
+  const next = create({ enabled: true });
+  next.screen("Next");
+  await next.flush();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].body.events[0].page, "/Next");
+  assert.ok(!("mode" in calls[1].body.app));
+});
+
+test("audience clears automatic standard state without inventing consent", async t => {
+  const storage = memory();
+  const { analytics, create, calls } = fixture(t, { storage });
+  analytics.screen("Pending");
+  await analytics.isEnabled();
+  await analytics.dispose();
+  assert.equal(storage.values.size, 1);
+  const audience = create({ mode: "audience", enabled: false });
+  assert.equal(await audience.isEnabled(), false);
+  await audience.flush();
+  assert.equal(storage.values.size, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("audience fails closed when preferences cannot be read or a mode is misspelled", async t => {
+  const storage = { ...memory(), async getItem() { throw new Error("storage offline"); } };
+  const { analytics, create, calls, issues } = fixture(t, { storage, mode: "audience" });
+  analytics.screen("Private");
+  assert.equal(await analytics.isEnabled(), false);
+  const invalid = create({ mode: "audiences" });
+  assert.equal(await invalid.isEnabled(), false);
+  await analytics.flush();
+  assert.equal(calls.length, 0);
+  assert.deepEqual(issues.map(issue => issue.issue), ["storage", "configuration"]);
 });
 
 test("opt-in is explicit, persistent and reversible", async t => {

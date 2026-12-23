@@ -10,7 +10,9 @@ export function createAnalytics(options: AnalyticsOptions): Analytics {
   if (Platform.OS !== "ios" && Platform.OS !== "android") return client(options);
   return client(options, {
     platform: Platform.OS,
-    osVersion: Platform.OS === "android" ? Platform.constants.Release : Platform.Version,
+    get osVersion() {
+      return Platform.OS === "android" ? Platform.constants.Release : String(Platform.Version);
+    },
     dimensions: () => Dimensions.get("screen"),
     foreground: () => AppState.currentState == null || AppState.currentState === "active",
     observe(listener) {
